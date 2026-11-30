@@ -42,6 +42,8 @@ docker run --rm -it \
   mosquitto_passwd -c /mosquitto/config/password mqttuser
   ```
 
+**Ajout**
+
 ## Lancement de la stack :
 ```bash
 # Démarrer les conteneurs
