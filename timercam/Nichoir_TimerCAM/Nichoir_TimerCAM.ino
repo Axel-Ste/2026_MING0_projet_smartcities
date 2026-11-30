@@ -4,14 +4,11 @@
 
 // CONFIG
 
-const char* WIFI_SSID = "NOM_DU_WIFI";
-const char* WIFI_PASSWORD = "MOT_DE_PASSE";
+const char* WIFI_SSID = "electroProjectWifi";
+const char* WIFI_PASSWORD = "B1MesureEnv";
 
 const char* MQTT_SERVER = "192.168.2.105";
 const int MQTT_PORT = 1883;
-
-const char* MQTT_USER = "nichoir";
-const char* MQTT_PASSWORD = "MOT_DE_PASSE_MQTT";
 
 // Topics MQTT
 const char* TOPIC_START = "nichoir/photo/start";
@@ -34,9 +31,7 @@ bool connecterMQTT() {
 
   Serial.println("Connexion MQTT...");
 
-  if (mqtt.connect("TimerCAM_Nichoir",
-                   MQTT_USER,
-                   MQTT_PASSWORD)) {
+  if (mqtt.connect("TimerCAM_Nichoir")) {
 
     Serial.println("MQTT connecte !");
     return true;
