@@ -37,6 +37,21 @@ services:
     networks:
       - backend
 
+  mqtt-connector:
+    build: ../connector
+    restart: unless-stopped
+    environment:
+      MQTT_HOST: mosquitto
+      MQTT_PORT: 1883
+
+      MYSQL_HOST: mariadb
+      MYSQL_DATABASE: esp32
+      MYSQL_USER: espuser
+      MYSQL_PASSWORD: password
+
+    networks:
+      - backend
+
 networks:
   backend:
     driver: bridge

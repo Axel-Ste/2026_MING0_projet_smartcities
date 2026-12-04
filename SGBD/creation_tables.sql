@@ -1,0 +1,15 @@
+CREATE TABLE images (
+    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+    photo_id VARCHAR(100) NOT NULL,
+    mqtt_timestamp DATETIME NOT NULL,
+    image_data LONGBLOB NOT NULL,
+    image_size INT NOT NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE batteries (
+    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+    niveau DECIMAL(5,2) NOT NULL,
+    mqtt_timestamp DATETIME NOT NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
