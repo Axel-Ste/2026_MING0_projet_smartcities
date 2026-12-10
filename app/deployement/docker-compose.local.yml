@@ -25,7 +25,7 @@ services:
     restart: unless-stopped
 
     environment:
-      MQTT_HOST: 192.168.2.105
+      MQTT_HOST: mosquitto
       MQTT_PORT: 1883
 
       MYSQL_HOST: mariadb
@@ -36,6 +36,32 @@ services:
     depends_on:
       mariadb:
         condition: service_healthy
+
+  
+  mosquitto:
+    image: eclipse-mosquitto:2
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:1883:1883"
+    volumes:
+      - ./mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+
+  
+  web:
+    build: ../web
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:5000:5000"
+    environment:
+      MYSQL_HOST: mariadb
+      MYSQL_DATABASE: esp32
+      MYSQL_USER: espuser
+      MYSQL_PASSWORD: ${DB_PASSWORD}
+    depends_on:
+      mariadb:
+        condition: service_healthy
+
+
 
 volumes:
   mariadb_data:
