@@ -1,159 +1,173 @@
+# correction les topics, la reconstruction des images et le format des messages de batterie
 import os
-import paho.mqtt.client as mqtt
-import mysql.connector
 from datetime import datetime
 
-MQTT_HOST = os.getenv("MQTT_HOST")
-MQTT_PORT = int(os.getenv("MQTT_PORT", 1883))
+import mysql.connector
+import paho.mqtt.client as mqtt
 
-MYSQL_HOST = os.getenv("MYSQL_HOST")
-MYSQL_DATABASE = os.getenv("MYSQL_DATABASE")
-MYSQL_USER = os.getenv("MYSQL_USER")
-MYSQL_PASSWORD = os.getenv("MYSQL_PASSWORD")
+MQTT_HOST = os.getenv("MQTT_HOST", "192.168.2.105")
+MQTT_PORT = int(os.getenv("MQTT_PORT", "1883"))
 
-TOPIC_START = "camera/start"
-TOPIC_CHUNK = "camera/chunk"
-TOPIC_END = "camera/end"
+MYSQL_HOST = os.getenv("MYSQL_HOST", "mariadb")
+MYSQL_DATABASE = os.getenv("MYSQL_DATABASE", "esp32")
+MYSQL_USER = os.getenv("MYSQL_USER", "espuser")
+MYSQL_PASSWORD = os.environ["MYSQL_PASSWORD"]
 
-TOPIC_BATTERY = "battery/level"
+TOPIC_START = "nichoir/photo/start"
+TOPIC_CHUNK = "nichoir/photo/chunk"
+TOPIC_END = "nichoir/photo/end"
+TOPIC_BATTERY = "nichoir/batterie"
 
-cnx = mysql.connector.connect(
-    host=MYSQL_HOST,
-    database=MYSQL_DATABASE,
-    user=MYSQL_USER,
-    password=MYSQL_PASSWORD
-)
-
-cursor = cnx.cursor()
-
-current_transfer = {
-    "photo_id": None,
-    "size": 0,
-    "chunks": 0,
-    "data": bytearray()
-}
+transfer = None
 
 
-def on_connect(client, userdata, flags, rc, properties=None):
-    print("MQTT connecté")
+def enregistrer_image(photo_id, image):
+    cnx = mysql.connector.connect(
+        host=MYSQL_HOST,
+        database=MYSQL_DATABASE,
+        user=MYSQL_USER,
+        password=MYSQL_PASSWORD
+    )
 
-    client.subscribe(TOPIC_START)
-    client.subscribe(TOPIC_CHUNK)
-    client.subscribe(TOPIC_END)
+    try:
+        cursor = cnx.cursor()
+        cursor.execute("""
+            INSERT INTO images
+            (photo_id, mqtt_timestamp, image_data, image_size)
+            VALUES (%s, %s, %s, %s)
+        """, (
+            photo_id,
+            datetime.now(),
+            image,
+            len(image)
+        ))
+        cnx.commit()
+        cursor.close()
+        print(f"Image enregistree : {photo_id}", flush=True)
+    finally:
+        cnx.close()
+
+
+def enregistrer_batterie(payload):
+    tension, niveau = payload.decode().split(",", 1)
+    tension_mv = int(tension)
+    pourcentage = float(niveau)
+
+    if tension_mv < 0 or not 0 <= pourcentage <= 100:
+        raise ValueError("Mesure batterie invalide")
+
+    cnx = mysql.connector.connect(
+        host=MYSQL_HOST,
+        database=MYSQL_DATABASE,
+        user=MYSQL_USER,
+        password=MYSQL_PASSWORD
+    )
+
+    try:
+        cursor = cnx.cursor()
+        cursor.execute("""
+            INSERT INTO batteries (niveau, mqtt_timestamp)
+            VALUES (%s, %s)
+        """, (pourcentage, datetime.now()))
+        cnx.commit()
+        cursor.close()
+        print(
+            f"Batterie : {tension_mv} mV, {pourcentage} %",
+            flush=True
+        )
+    finally:
+        cnx.close()
+
+
+def on_connect(client, userdata, flags, reason_code, properties):
+    if reason_code != 0:
+        print(f"Erreur MQTT : {reason_code}", flush=True)
+        return
+
+    print("MQTT connecte", flush=True)
+    client.subscribe("nichoir/photo/#")
     client.subscribe(TOPIC_BATTERY)
 
 
-def save_image():
-    global current_transfer
-
-    cursor.execute("""
-        INSERT INTO images
-        (
-            photo_id,
-            mqtt_timestamp,
-            image_data,
-            image_size
-        )
-        VALUES (%s,%s,%s,%s)
-    """, (
-        current_transfer["photo_id"],
-        datetime.now(),
-        bytes(current_transfer["data"]),
-        len(current_transfer["data"])
-    ))
-
-    cnx.commit()
-
-    print(
-        f"Image enregistrée : "
-        f"{current_transfer['photo_id']} "
-        f"({len(current_transfer['data'])} octets)"
-    )
-
-
-def save_battery(level):
-
-    cursor.execute("""
-        INSERT INTO batteries
-        (
-            niveau,
-            mqtt_timestamp
-        )
-        VALUES (%s,%s)
-    """, (
-        float(level),
-        datetime.now()
-    ))
-
-    cnx.commit()
-
-
 def on_message(client, userdata, msg):
+    global transfer
 
-    global current_transfer
+    try:
+        if msg.topic == TOPIC_START:
+            photo_id, taille, nombre = msg.payload.decode().split(",")
 
-    if msg.topic == TOPIC_START:
+            taille = int(taille)
+            nombre = int(nombre)
 
-        photo_id, size, chunks = msg.payload.decode().split(",")
+            if not photo_id or not 0 < taille <= 5_000_000:
+                raise ValueError("Taille photo invalide")
 
-        current_transfer = {
-            "photo_id": photo_id,
-            "size": int(size),
-            "chunks": int(chunks),
-            "data": bytearray()
-        }
+            if nombre != (taille + 1023) // 1024:
+                raise ValueError("Nombre de blocs invalide")
 
-        print(f"Début transfert {photo_id}")
+            transfer = {
+                "id": photo_id,
+                "taille": taille,
+                "nombre": nombre,
+                "blocs": {}
+            }
 
-    elif msg.topic == TOPIC_CHUNK:
+            print(f"Debut photo : {photo_id}", flush=True)
 
-        payload = msg.payload
+        elif msg.topic == TOPIC_CHUNK:
+            if transfer is None or len(msg.payload) < 4:
+                return
 
-        chunk_number = int.from_bytes(
-            payload[:4],
-            byteorder='big'
-        )
+            numero = int.from_bytes(msg.payload[:4], "big")
 
-        jpeg_data = payload[4:]
+            if numero < transfer["nombre"]:
+                transfer["blocs"][numero] = msg.payload[4:]
 
-        current_transfer["data"].extend(jpeg_data)
+        elif msg.topic == TOPIC_END:
+            if transfer is None:
+                return
 
-        print(
-            f"Chunk {chunk_number}/"
-            f"{current_transfer['chunks']}"
-        )
+            photo = transfer
+            transfer = None
 
-    elif msg.topic == TOPIC_END:
+            if msg.payload.decode() != photo["id"]:
+                print("Identifiant incorrect", flush=True)
+                return
 
-        received_id = msg.payload.decode()
+            if len(photo["blocs"]) != photo["nombre"]:
+                print("Photo incomplete", flush=True)
+                return
 
-        if received_id == current_transfer["photo_id"]:
+            image = b"".join(
+                photo["blocs"][i]
+                for i in range(photo["nombre"])
+            )
 
-            save_image()
+            if (len(image) != photo["taille"] or
+                    not image.startswith(b"\xff\xd8") or
+                    not image.endswith(b"\xff\xd9")):
+                print("JPEG invalide", flush=True)
+                return
 
-        current_transfer = {
-            "photo_id": None,
-            "size": 0,
-            "chunks": 0,
-            "data": bytearray()
-        }
+            enregistrer_image(photo["id"], image)
 
-    elif msg.topic == TOPIC_BATTERY:
+        elif msg.topic == TOPIC_BATTERY:
+            enregistrer_batterie(msg.payload)
 
-        level = msg.payload.decode()
-
-        save_battery(level)
-
-        print(f"Batterie : {level}")
+    except (ValueError, KeyError, UnicodeDecodeError,
+            mysql.connector.Error) as erreur:
+        print(f"Erreur traitement : {erreur}", flush=True)
 
 
 client = mqtt.Client(
-    mqtt.CallbackAPIVersion.VERSION2
+    mqtt.CallbackAPIVersion.VERSION2,
+    client_id="Nichoir_Connector"
 )
 
 client.on_connect = on_connect
 client.on_message = on_message
 
-client.connect(MQTT_HOST, MQTT_PORT)
+print("Connexion au broker MQTT...", flush=True)
 
+client.connect(MQTT_HOST, MQTT_PORT, 60)
 client.loop_forever()
