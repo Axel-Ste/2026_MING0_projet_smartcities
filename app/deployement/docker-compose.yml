@@ -2,40 +2,28 @@
 services:
   mariadb:
     image: mariadb:11
-    container_name: mariadb
     restart: unless-stopped
-
     environment:
       MARIADB_ROOT_PASSWORD: ${DB_ROOT_PASSWORD}
-      MARIADB_DATABASE: ${DB_NAME}
-      MARIADB_USER: ${DB_USER}
+      MARIADB_DATABASE: esp32
+      MARIADB_USER: espuser
       MARIADB_PASSWORD: ${DB_PASSWORD}
-
-    ports:
-      - "3306:3306"
-
     volumes:
-      - ./mariadb/data:/var/lib/mysql
-
-    networks:
-      - backend
+      - mariadb_data:/var/lib/mysql
+      - ../../SGBD/creation_tables.sql:/docker-entrypoint-initdb.d/creation_tables.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "healthcheck.sh --connect --innodb_initialized"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
 
   mosquitto:
     image: eclipse-mosquitto:2
-    container_name: mosquitto
     restart: unless-stopped
-
     ports:
       - "1883:1883"
-      - "9001:9001"
-
     volumes:
-      - ./mosquitto/config:/mosquitto/config
-      - ./mosquitto/data:/mosquitto/data
-      - ./mosquitto/log:/mosquitto/log
-
-    networks:
-      - backend
+      - ./mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
 
   mqtt-connector:
     build: ../connector
@@ -43,15 +31,29 @@ services:
     environment:
       MQTT_HOST: mosquitto
       MQTT_PORT: 1883
-
       MYSQL_HOST: mariadb
       MYSQL_DATABASE: esp32
       MYSQL_USER: espuser
-      MYSQL_PASSWORD: password
+      MYSQL_PASSWORD: ${DB_PASSWORD}
+    depends_on:
+      mariadb:
+        condition: service_healthy
+      mosquitto:
+        condition: service_started
 
-    networks:
-      - backend
+  web:
+    build: ../web
+    restart: unless-stopped
+    ports:
+      - "5000:5000"
+    environment:
+      MYSQL_HOST: mariadb
+      MYSQL_DATABASE: esp32
+      MYSQL_USER: espuser
+      MYSQL_PASSWORD: ${DB_PASSWORD}
+    depends_on:
+      mariadb:
+        condition: service_healthy
 
-networks:
-  backend:
-    driver: bridge
+volumes:
+  mariadb_data:
