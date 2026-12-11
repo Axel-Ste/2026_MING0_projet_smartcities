@@ -1,8 +1,10 @@
+
 #include "M5TimerCAM.h"
 #include <WiFi.h>
 #include <PubSubClient.h>
+#include "esp_sleep.h"
 
-// CONFIG
+// CONFIGURATION
 
 const char* WIFI_SSID = "electroProjectWifi";
 const char* WIFI_PASSWORD = "B1MesureEnv";
@@ -10,52 +12,115 @@ const char* WIFI_PASSWORD = "B1MesureEnv";
 const char* MQTT_SERVER = "192.168.2.105";
 const int MQTT_PORT = 1883;
 
-// Topics MQTT
 const char* TOPIC_START = "nichoir/photo/start";
 const char* TOPIC_CHUNK = "nichoir/photo/chunk";
 const char* TOPIC_END = "nichoir/photo/end";
+const char* TOPIC_BATTERIE = "nichoir/batterie";
 
+const int PIR_PIN = 13;
+const int IR_PIN = 4;
+
+const bool UTILISER_LED_IR = false;
+
+const uint32_t TEMPORISATION = 15;
+const uint32_t STABILISATION_PIR = 30000;
 const size_t CHUNK_SIZE = 1024;
+
+RTC_DATA_ATTR bool temporisationActive = false;
 
 WiFiClient wifiClient;
 PubSubClient mqtt(wifiClient);
-WiFiServer webServer(80);
 
-bool cameraOK = false;
+// CONNEXIONS
 
-// CONNEXION MQTT
+bool connecterWiFi() {
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
 
-bool connecterMQTT() {
+  Serial.print("Connexion Wi-Fi");
 
-  if (mqtt.connected()) return true;
+  unsigned long debut = millis();
 
-  Serial.println("Connexion MQTT...");
-
-  if (mqtt.connect("TimerCAM_Nichoir")) {
-
-    Serial.println("MQTT connecte !");
-    return true;
+  while (WiFi.status() != WL_CONNECTED &&
+         millis() - debut < 20000) {
+    delay(500);
+    Serial.print(".");
   }
 
-  Serial.printf("Erreur MQTT : %d\n", mqtt.state());
+  if (WiFi.status() != WL_CONNECTED) {
+    Serial.println("\nErreur Wi-Fi");
+    return false;
+  }
+
+  Serial.println("\nWi-Fi connecte");
+  Serial.print("IP TimerCAM : ");
+  Serial.println(WiFi.localIP());
+
+  return true;
+}
+
+bool connecterMQTT() {
+  mqtt.setServer(MQTT_SERVER, MQTT_PORT);
+
+  if (!mqtt.setBufferSize(2048)) {
+    Serial.println("Erreur buffer MQTT");
+    return false;
+  }
+
+  for (int i = 0; i < 3; i++) {
+    Serial.println("Connexion MQTT...");
+
+    String clientId = "TimerCAM_" +
+                      String((uint32_t)ESP.getEfuseMac(), HEX);
+
+    if (mqtt.connect(clientId.c_str())) {
+      Serial.println("MQTT connecte !");
+      return true;
+    }
+
+    Serial.printf("Erreur MQTT : %d\n", mqtt.state());
+    delay(1000);
+  }
+
   return false;
 }
 
-// CAPTURE ET ENVOI
+// PHOTOGRAPHIE
 
 bool envoyerPhoto() {
+  Serial.println("Initialisation camera...");
 
-  if (!cameraOK ||
-      WiFi.status() != WL_CONNECTED ||
-      !connecterMQTT()) {
-
-    Serial.println("Camera ou reseau indisponible");
+  if (!TimerCAM.Camera.begin()) {
+    Serial.println("Erreur camera");
     return false;
+  }
+
+  TimerCAM.Camera.sensor->set_pixformat(
+      TimerCAM.Camera.sensor, PIXFORMAT_JPEG);
+
+  TimerCAM.Camera.sensor->set_framesize(
+      TimerCAM.Camera.sensor, FRAMESIZE_VGA);
+
+  TimerCAM.Camera.sensor->set_vflip(
+      TimerCAM.Camera.sensor, 1);
+
+  TimerCAM.Camera.sensor->set_hmirror(
+      TimerCAM.Camera.sensor, 0);
+
+  if (UTILISER_LED_IR) {
+    digitalWrite(IR_PIN, HIGH);
+    delay(200);
   }
 
   Serial.println("Capture JPEG...");
 
-  if (!TimerCAM.Camera.get()) {
+  bool captureOK = TimerCAM.Camera.get();
+
+  if (UTILISER_LED_IR) {
+    digitalWrite(IR_PIN, LOW);
+  }
+
+  if (!captureOK) {
     Serial.println("Erreur capture");
     return false;
   }
@@ -71,9 +136,8 @@ bool envoyerPhoto() {
   size_t nombreBlocs =
       (taille + CHUNK_SIZE - 1) / CHUNK_SIZE;
 
-  // Id unique pour cette session de test
   String id = String((uint32_t)ESP.getEfuseMac(), HEX)
-            + "_" + String(millis());
+            + "_" + String(esp_random(), HEX);
 
   String start = id + "," +
                  String(taille) + "," +
@@ -91,15 +155,12 @@ bool envoyerPhoto() {
     mqtt.loop();
   }
 
-  // Chaque message commence par un numero de bloc
   uint8_t paquet[CHUNK_SIZE + 4];
 
   for (size_t i = 0; i < nombreBlocs && succes; i++) {
-
     size_t debut = i * CHUNK_SIZE;
     size_t longueur = min(CHUNK_SIZE, taille - debut);
 
-    // Numero de bloc sur 4 octets
     paquet[0] = (i >> 24) & 0xFF;
     paquet[1] = (i >> 16) & 0xFF;
     paquet[2] = (i >> 8) & 0xFF;
@@ -115,14 +176,16 @@ bool envoyerPhoto() {
     );
 
     mqtt.loop();
-    delay(10);
+    delay(20);
   }
 
   if (succes) {
     delay(100);
     succes = mqtt.publish(
         TOPIC_END, id.c_str(), false);
+
     mqtt.loop();
+    delay(200);
   }
 
   TimerCAM.Camera.free();
@@ -134,141 +197,118 @@ bool envoyerPhoto() {
   return succes;
 }
 
-// INIT
+// BATTERIE
+
+void envoyerBatterie() {
+  int tension = TimerCAM.Power.getBatteryVoltage();
+  int niveau = TimerCAM.Power.getBatteryLevel();
+
+  niveau = constrain(niveau, 0, 100);
+
+  String message = String(tension) + "," + String(niveau);
+
+  Serial.printf("Batterie : %d mV - %d %%\n",
+                tension, niveau);
+
+  if (mqtt.publish(TOPIC_BATTERIE, message.c_str())) {
+    mqtt.loop();
+    delay(200);
+  } else {
+    Serial.println("Erreur envoi batterie");
+  }
+}
+
+// DEEP SLEEP
+
+void attendreMouvement() {
+  Serial.println("Attente du prochain mouvement...");
+
+  while (digitalRead(PIR_PIN) == HIGH) {
+    delay(100);
+  }
+
+  delay(300);
+
+  esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
+  esp_sleep_enable_ext0_wakeup(GPIO_NUM_13, 1);
+
+  Serial.println("Deep sleep : attente PIR");
+  Serial.flush();
+
+  esp_deep_sleep_start();
+}
+
+void dormirTemporisation() {
+  temporisationActive = true;
+
+  esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
+
+  esp_sleep_enable_timer_wakeup(
+      (uint64_t)TEMPORISATION * 1000000ULL);
+
+  Serial.printf("Temporisation : %lu secondes\n",
+                (unsigned long)TEMPORISATION);
+
+  Serial.println("Entree en deep sleep");
+  Serial.flush();
+
+  esp_deep_sleep_start();
+}
+
+// PROGRAMME PRINCIPAL
 
 void setup() {
+  TimerCAM.begin(true);
 
-  TimerCAM.begin();
+  pinMode(PIR_PIN, INPUT);
+  pinMode(IR_PIN, OUTPUT);
+  digitalWrite(IR_PIN, LOW);
 
   Serial.println();
   Serial.println("=== NICHOIR CONNECTE ===");
 
-  cameraOK = TimerCAM.Camera.begin();
+  esp_sleep_wakeup_cause_t reveil =
+      esp_sleep_get_wakeup_cause();
 
-  if (!cameraOK) {
-    Serial.println("Erreur camera");
-    return;
+  if (reveil == ESP_SLEEP_WAKEUP_TIMER &&
+      temporisationActive) {
+
+    temporisationActive = false;
+
+    Serial.println("Fin de temporisation");
+    attendreMouvement();
   }
 
-  Serial.println("Camera initialisee");
+  if (reveil == ESP_SLEEP_WAKEUP_EXT0 &&
+      !temporisationActive) {
 
-  TimerCAM.Camera.sensor->set_pixformat(
-      TimerCAM.Camera.sensor, PIXFORMAT_JPEG);
+    Serial.println("Mouvement detecte !");
 
-  TimerCAM.Camera.sensor->set_framesize(
-      TimerCAM.Camera.sensor, FRAMESIZE_QVGA);
+    if (connecterWiFi() && connecterMQTT()) {
+      envoyerPhoto();
+      envoyerBatterie();
 
-  TimerCAM.Camera.sensor->set_vflip(
-      TimerCAM.Camera.sensor, 1);
+      mqtt.disconnect();
+    } else {
+      Serial.println("Transmission impossible");
+    }
 
-  TimerCAM.Camera.sensor->set_hmirror(
-      TimerCAM.Camera.sensor, 0);
+    WiFi.disconnect(true);
+    WiFi.mode(WIFI_OFF);
 
-  WiFi.mode(WIFI_STA);
-  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-
-  Serial.print("Connexion Wi-Fi");
-
-  unsigned long debut = millis();
-
-  while (WiFi.status() != WL_CONNECTED &&
-         millis() - debut < 20000) {
-
-    delay(500);
-    Serial.print(".");
+    dormirTemporisation();
   }
 
-  if (WiFi.status() != WL_CONNECTED) {
-    Serial.println("\nErreur Wi-Fi");
-    return;
-  }
+  temporisationActive = false;
 
-  Serial.println("\nWi-Fi connecte");
+  Serial.println("Demarrage initial");
+  Serial.println("Stabilisation du PIR...");
 
-  Serial.print("IP TimerCAM : ");
-  Serial.println(WiFi.localIP());
+  delay(STABILISATION_PIR);
 
-  mqtt.setServer(MQTT_SERVER, MQTT_PORT);
-
-  if (!mqtt.setBufferSize(2048)) {
-    Serial.println("Erreur buffer MQTT");
-    return;
-  }
-
-  connecterMQTT();
-
-  webServer.begin();
-
-  Serial.println("Serveur Web pret");
+  Serial.println("PIR stabilise");
+  attendreMouvement();
 }
 
 void loop() {
-
-  if (!cameraOK || WiFi.status() != WL_CONNECTED) {
-    delay(500);
-    return;
-  }
-
-  if (!mqtt.connected()) {
-    static unsigned long dernierEssai = 0;
-
-    if (millis() - dernierEssai > 5000) {
-      dernierEssai = millis();
-      connecterMQTT();
-    }
-  }
-
-  mqtt.loop();
-
-  WiFiClient client = webServer.available();
-
-  if (!client) {
-    delay(10);
-    return;
-  }
-
-  client.setTimeout(2000);
-
-  String request = client.readStringUntil('\n');
-  request.trim();
-
-  while (client.connected()) {
-    String line = client.readStringUntil('\n');
-
-    if (line == "\r" || line.length() == 0)
-      break;
-  }
-
-  // Page Web
-  if (request.startsWith("GET /capture ")) {
-
-    bool resultat = envoyerPhoto();
-
-    client.println("HTTP/1.1 200 OK");
-    client.println("Content-Type: text/html; charset=utf-8");
-    client.println("Connection: close");
-    client.println();
-
-    client.println("<h2>Nichoir Connecte</h2>");
-
-    if (resultat) {
-      client.println("<p>Photo publiee via MQTT !</p>");
-    } else {
-      client.println("<p>Echec de transmission.</p>");
-    }
-
-    client.println("<a href='/'>Retour</a>");
-
-  } else {
-
-    client.println("HTTP/1.1 200 OK");
-    client.println("Content-Type: text/html; charset=utf-8");
-    client.println("Connection: close");
-    client.println();
-
-    client.println("<h2>Projet Nichoir Connecte</h2>");
-    client.println("<a href='/capture'>Prendre une photo</a>");
-  }
-
-  client.stop();
 }
